@@ -9,6 +9,7 @@ from collections.abc import Callable
 import httpx
 
 from ops_ai_agent.adapters.webhook_server import (
+    AlertDeduplicator,
     SlidingWindowRateLimiter,
     create_handler,
     verify_signature,
@@ -48,9 +49,13 @@ def _start_server(
     *,
     secret: str | None = _SECRET,
     max_per_minute: int = 100,
+    deduplicator: AlertDeduplicator | None = None,
 ):
     handler_cls = create_handler(
-        on_alert, secret=secret, rate_limiter=SlidingWindowRateLimiter(max_per_minute)
+        on_alert,
+        secret=secret,
+        rate_limiter=SlidingWindowRateLimiter(max_per_minute),
+        deduplicator=deduplicator,
     )
     from http.server import ThreadingHTTPServer
 
@@ -126,7 +131,8 @@ class TestWebhookEndpoint:
             shutdown()
         assert response.status_code == 200
         payload = response.json()
-        assert payload["summary"] == "要約"
+        assert payload["processed"][0]["summary"] == "要約"
+        assert payload["skipped"] == []
         assert received[0].title == "HighErrorRate"
 
     def test_invalid_json_returns_400(self):
@@ -208,3 +214,144 @@ class TestWebhookEndpoint:
         finally:
             shutdown()
         assert response.status_code == 405
+
+
+def _group(*items: tuple[str, str]) -> dict:
+    return {
+        "alerts": [
+            {
+                "status": status,
+                "labels": {"alertname": name, "severity": "critical"},
+                "annotations": {"description": name},
+            }
+            for name, status in items
+        ]
+    }
+
+
+class TestAlertDeduplicator:
+    def test_first_is_new_second_is_duplicate(self):
+        dedup = AlertDeduplicator(60, clock=lambda: 100.0)
+        assert dedup.is_duplicate("k") is False
+        assert dedup.is_duplicate("k") is True
+
+    def test_expires_after_ttl(self):
+        now = 100.0
+        dedup = AlertDeduplicator(60, clock=lambda: now)
+        assert dedup.is_duplicate("k") is False
+        now = 161.0
+        assert dedup.is_duplicate("k") is False
+
+    def test_forget_allows_reprocessing(self):
+        dedup = AlertDeduplicator(60, clock=lambda: 100.0)
+        dedup.is_duplicate("k")
+        dedup.forget("k")
+        assert dedup.is_duplicate("k") is False
+
+    def test_zero_ttl_disables(self):
+        dedup = AlertDeduplicator(0)
+        assert dedup.is_duplicate("k") is False
+        assert dedup.is_duplicate("k") is False
+
+    def test_keys_are_isolated(self):
+        dedup = AlertDeduplicator(60, clock=lambda: 100.0)
+        assert dedup.is_duplicate("a") is False
+        assert dedup.is_duplicate("b") is False
+
+
+class TestGroupedAlerts:
+    def test_all_firing_alerts_in_group_are_triaged(self):
+        received: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            received.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(on_alert, secret=None)
+        try:
+            response = httpx.post(url, json=_group(("A", "firing"), ("B", "firing")))
+        finally:
+            shutdown()
+        assert response.status_code == 200
+        assert received == ["A", "B"]
+        assert len(response.json()["processed"]) == 2
+
+    def test_resolved_alerts_are_skipped_without_triage(self):
+        received: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            received.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(on_alert, secret=None)
+        try:
+            response = httpx.post(url, json=_group(("A", "resolved"), ("B", "firing")))
+        finally:
+            shutdown()
+        assert response.status_code == 200
+        assert received == ["B"]
+        assert response.json()["skipped"] == [{"title": "A", "reason": "resolved"}]
+
+    def test_resolved_only_payload_returns_200_without_calling_on_alert(self):
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(on_alert, secret=None)
+        try:
+            response = httpx.post(url, json=_group(("A", "resolved")))
+        finally:
+            shutdown()
+        assert response.status_code == 200
+        assert calls == []
+        assert response.json() == {
+            "processed": [],
+            "skipped": [{"title": "A", "reason": "resolved"}],
+        }
+
+    def test_resend_is_deduplicated(self):
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        try:
+            first = httpx.post(url, json=_group(("A", "firing")))
+            second = httpx.post(url, json=_group(("A", "firing")))
+        finally:
+            shutdown()
+        assert calls == ["A"]
+        assert len(first.json()["processed"]) == 1
+        assert second.status_code == 200
+        assert second.json()["skipped"] == [{"title": "A", "reason": "duplicate"}]
+
+    def test_failed_alert_is_retried_on_resend_but_succeeded_one_is_not(self):
+        calls: list[str] = []
+        fail = {"B": True}
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            if fail.get(alert.title):
+                msg = "boom"
+                raise RuntimeError(msg)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        try:
+            body = _group(("A", "firing"), ("B", "firing"))
+            first = httpx.post(url, json=body)
+            fail["B"] = False
+            second = httpx.post(url, json=body)
+        finally:
+            shutdown()
+        assert first.status_code == 502
+        assert second.status_code == 200
+        assert calls == ["A", "B", "B"]

@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import threading
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,8 @@ from ops_ai_agent.domain.models import TriageReport
 from ops_ai_agent.domain.webhook import (
     NormalizedAlert,
     WebhookPayloadError,
+    alert_key,
+    is_resolved,
     parse_alert_payload,
 )
 
@@ -47,13 +50,45 @@ class SlidingWindowRateLimiter:
         return True
 
 
+class AlertDeduplicator:
+    """同一アラートの再通知（repeat_interval など）を一定時間抑止する。"""
+
+    def __init__(
+        self, ttl_seconds: float, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._ttl = ttl_seconds
+        self._clock = clock
+        self._seen: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def is_duplicate(self, key: str) -> bool:
+        """未処理なら処理済みとして記録して False、窓内の再送なら True を返す。"""
+        if self._ttl <= 0:
+            return False
+        now = self._clock()
+        with self._lock:
+            self._seen = {k: t for k, t in self._seen.items() if now - t < self._ttl}
+            if key in self._seen:
+                return True
+            self._seen[key] = now
+            return False
+
+    def forget(self, key: str) -> None:
+        """処理に失敗したアラートを記録から外し、再送で再処理できるようにする。"""
+        with self._lock:
+            self._seen.pop(key, None)
+
+
 def create_handler(
     on_alert: Callable[[NormalizedAlert], TriageReport],
     *,
     secret: str | None,
     rate_limiter: SlidingWindowRateLimiter,
+    deduplicator: AlertDeduplicator | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """設定済みのリクエストハンドラクラスを生成する。"""
+
+    dedup = deduplicator or AlertDeduplicator(0)
 
     class WebhookHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802 (http.server の命名規約)
@@ -74,21 +109,38 @@ def create_handler(
                 payload = json.loads(body.decode())
                 if not isinstance(payload, dict):
                     raise ValueError("top-level must be an object")
-                alert = parse_alert_payload(payload)
+                alerts = parse_alert_payload(payload)
             except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
                 self._send_json(400, {"error": "unrecognized payload"})
                 return
             except WebhookPayloadError:
                 self._send_json(400, {"error": "unrecognized payload"})
                 return
-            try:
-                report = on_alert(alert)
-            except Exception:
-                # 内部エラーの詳細は漏らさず、サーバログにのみ記録する
-                self.log_error("triage failed")
+            reports: list[dict[str, object]] = []
+            skipped: list[dict[str, str]] = []
+            failed = False
+            for alert in alerts:
+                if is_resolved(alert):
+                    skipped.append({"title": alert.title, "reason": "resolved"})
+                    continue
+                key = alert_key(alert)
+                if dedup.is_duplicate(key):
+                    skipped.append({"title": alert.title, "reason": "duplicate"})
+                    continue
+                try:
+                    report = on_alert(alert)
+                except Exception:
+                    # 内部エラーの詳細は漏らさず、サーバログにのみ記録する
+                    self.log_error("triage failed")
+                    dedup.forget(key)
+                    failed = True
+                    continue
+                reports.append(report.model_dump(mode="json"))
+            if failed:
+                # 再送時は成功済みが重複排除され、失敗分だけ再処理される
                 self._send_json(502, {"error": "triage failed"})
                 return
-            self._send_json(200, report.model_dump(mode="json"))
+            self._send_json(200, {"processed": reports, "skipped": skipped})
 
         def do_GET(self) -> None:  # noqa: N802
             self.send_error(405)
@@ -112,12 +164,16 @@ def run_webhook_server(
     *,
     secret: str | None,
     max_per_minute: int,
+    dedup_seconds: float = 0,
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> ThreadingHTTPServer:
     """サーバを構築して serve_forever を開始する（ブロッキング）。"""
     handler_cls = create_handler(
-        on_alert, secret=secret, rate_limiter=SlidingWindowRateLimiter(max_per_minute)
+        on_alert,
+        secret=secret,
+        rate_limiter=SlidingWindowRateLimiter(max_per_minute),
+        deduplicator=AlertDeduplicator(dedup_seconds),
     )
     server = ThreadingHTTPServer((host, port), handler_cls)
     server.serve_forever()

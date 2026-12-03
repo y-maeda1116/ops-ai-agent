@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     webhook_rate_limit: int = Field(
         default=30, validation_alias="OPS_AGENT_WEBHOOK_RATE_LIMIT"
     )
+    webhook_dedup_seconds: int = Field(
+        default=3600, ge=0, validation_alias="OPS_AGENT_WEBHOOK_DEDUP_SECONDS"
+    )
     prometheus_url: str | None = Field(
         default=None, validation_alias="OPS_AGENT_PROMETHEUS_URL"
     )

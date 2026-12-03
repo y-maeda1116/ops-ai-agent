@@ -3,7 +3,10 @@
 import pytest
 
 from ops_ai_agent.domain.webhook import (
+    NormalizedAlert,
     WebhookPayloadError,
+    alert_key,
+    is_resolved,
     parse_alert_payload,
     to_alert_text,
 )
@@ -50,7 +53,7 @@ _GRAFANA = {
 
 
 def test_parse_alertmanager_payload():
-    alert = parse_alert_payload(_ALERTMANAGER)
+    (alert,) = parse_alert_payload(_ALERTMANAGER)
     assert alert.source == "alertmanager"
     assert alert.title == "HighErrorRate"
     assert alert.description == "5xxレートが5%を超えました"
@@ -67,12 +70,12 @@ def test_parse_alertmanager_uses_summary_when_no_description():
             }
         ]
     }
-    alert = parse_alert_payload(payload)
+    (alert,) = parse_alert_payload(payload)
     assert alert.description == "応答遅延"
 
 
 def test_parse_pagerduty_payload():
-    alert = parse_alert_payload(_PAGERDUTY)
+    (alert,) = parse_alert_payload(_PAGERDUTY)
     assert alert.source == "pagerduty"
     assert alert.title == "DB CPU高負荷"
     assert alert.description == "DBサーバのCPUが95%を超過"
@@ -81,7 +84,7 @@ def test_parse_pagerduty_payload():
 
 
 def test_parse_grafana_payload():
-    alert = parse_alert_payload(_GRAFANA)
+    (alert,) = parse_alert_payload(_GRAFANA)
     assert alert.source == "grafana"
     assert alert.title == "High latency"
     assert alert.description == "p99が1秒を超えました"
@@ -99,8 +102,79 @@ def test_alertmanager_without_alerts_raises():
 
 
 def test_to_alert_text_contains_fields():
-    text = to_alert_text(parse_alert_payload(_ALERTMANAGER))
+    text = to_alert_text(parse_alert_payload(_ALERTMANAGER)[0])
     assert "alertmanager" in text
     assert "HighErrorRate" in text
     assert "5xxレートが5%を超えました" in text
     assert "critical" in text
+
+
+def _alertmanager_item(name: str, status: str = "firing", **labels: str) -> dict:
+    return {
+        "status": status,
+        "labels": {"alertname": name, "severity": "critical", **labels},
+        "annotations": {"description": f"{name} 発生"},
+    }
+
+
+def test_alertmanager_group_returns_all_alerts():
+    payload = {
+        "status": "firing",
+        "alerts": [
+            _alertmanager_item("A"),
+            _alertmanager_item("B"),
+            _alertmanager_item("C"),
+        ],
+    }
+    alerts = parse_alert_payload(payload)
+    assert [a.title for a in alerts] == ["A", "B", "C"]
+
+
+def test_alertmanager_non_object_alert_raises():
+    with pytest.raises(WebhookPayloadError):
+        parse_alert_payload({"alerts": [_alertmanager_item("A"), "oops"]})
+
+
+def test_alertmanager_fingerprint_uses_given_value():
+    item = _alertmanager_item("A")
+    item["fingerprint"] = "abc123"
+    (alert,) = parse_alert_payload({"alerts": [item]})
+    assert alert.fingerprint == "alertmanager:abc123"
+
+
+def test_alertmanager_fingerprint_is_stable_hash_of_labels():
+    first = parse_alert_payload({"alerts": [_alertmanager_item("A", service="api")]})
+    again = parse_alert_payload({"alerts": [_alertmanager_item("A", service="api")]})
+    other = parse_alert_payload({"alerts": [_alertmanager_item("A", service="db")]})
+    assert first[0].fingerprint == again[0].fingerprint
+    assert first[0].fingerprint != other[0].fingerprint
+
+
+def test_alertmanager_alert_status_overrides_group_status():
+    payload = {
+        "status": "firing",
+        "alerts": [
+            _alertmanager_item("A", "firing"),
+            _alertmanager_item("B", "resolved"),
+        ],
+    }
+    alerts = parse_alert_payload(payload)
+    assert [is_resolved(a) for a in alerts] == [False, True]
+
+
+def _normalized(status: str) -> NormalizedAlert:
+    return NormalizedAlert(
+        source="grafana", title="t", description="d", severity=None, status=status
+    )
+
+
+def test_is_resolved_covers_resolved_and_ok():
+    assert is_resolved(_normalized("resolved"))
+    assert is_resolved(_normalized("Resolved"))
+    assert is_resolved(_normalized("ok"))
+    assert not is_resolved(_normalized("firing"))
+    assert not is_resolved(_normalized("alerting"))
+
+
+def test_alert_key_falls_back_to_source_and_title():
+    assert alert_key(_normalized("firing")) == "grafana:t"
