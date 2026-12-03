@@ -3,14 +3,21 @@
 import hashlib
 import hmac
 import json
+import socket
 import threading
 from collections.abc import Callable
 
 import httpx
+import pytest
 
 from ops_ai_agent.adapters.webhook_server import (
+    AlertWorker,
     SlidingWindowRateLimiter,
+    WebhookConfigError,
+    client_key,
     create_handler,
+    is_loopback_host,
+    validate_bind_security,
     verify_signature,
 )
 from ops_ai_agent.domain.models import TriageReport
@@ -43,6 +50,14 @@ def _report() -> TriageReport:
     )
 
 
+_worker: AlertWorker | None = None
+
+
+def _wait_idle() -> None:
+    assert _worker is not None
+    _worker.wait_idle()
+
+
 def _start_server(
     on_alert: Callable[[NormalizedAlert], TriageReport],
     *,
@@ -53,6 +68,9 @@ def _start_server(
         on_alert, secret=secret, rate_limiter=SlidingWindowRateLimiter(max_per_minute)
     )
     from http.server import ThreadingHTTPServer
+
+    global _worker  # noqa: PLW0603
+    _worker = handler_cls.worker  # type: ignore[attr-defined]
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -122,11 +140,11 @@ class TestWebhookEndpoint:
             response = httpx.post(
                 url, content=body, headers={"X-Signature": _sign(body)}
             )
+            _wait_idle()
         finally:
             shutdown()
-        assert response.status_code == 200
-        payload = response.json()
-        assert payload["summary"] == "要約"
+        assert response.status_code == 202
+        assert response.json() == {"status": "accepted"}
         assert received[0].title == "HighErrorRate"
 
     def test_invalid_json_returns_400(self):
@@ -176,30 +194,76 @@ class TestWebhookEndpoint:
             response = httpx.post(url, json=_ALERTMANAGER)
         finally:
             shutdown()
-        assert response.status_code == 200
+        assert response.status_code == 202
 
     def test_rate_limit_returns_429(self):
         url, shutdown = _start_server(
             lambda _a: _report(), secret=None, max_per_minute=1
         )
         try:
-            assert httpx.post(url, json=_ALERTMANAGER).status_code == 200
+            assert httpx.post(url, json=_ALERTMANAGER).status_code == 202
             assert httpx.post(url, json=_ALERTMANAGER).status_code == 429
         finally:
             shutdown()
 
-    def test_triage_failure_returns_502_without_details(self):
-        def on_alert(_alert: NormalizedAlert) -> TriageReport:
-            msg = "APIキー sk-xxx が無効"
-            raise RuntimeError(msg)
+    def test_triage_failure_does_not_leak_details_and_worker_survives(self):
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            if len(calls) == 1:
+                msg = "APIキー sk-xxx が無効"
+                raise RuntimeError(msg)
+            return _report()
 
         url, shutdown = _start_server(on_alert, secret=None)
         try:
-            response = httpx.post(url, json=_ALERTMANAGER)
+            first = httpx.post(url, json=_ALERTMANAGER)
+            second = httpx.post(url, json=_ALERTMANAGER)
+            _wait_idle()
         finally:
             shutdown()
-        assert response.status_code == 502
-        assert "sk-xxx" not in response.text
+        # 受信側には失敗が影響せず 202、失敗後もワーカーは次の処理を続ける
+        assert first.status_code == 202
+        assert "sk-xxx" not in first.text
+        assert second.status_code == 202
+        assert len(calls) == 2
+
+    def test_response_does_not_wait_for_triage(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def on_alert(_alert: NormalizedAlert) -> TriageReport:
+            started.set()
+            release.wait(timeout=10)
+            return _report()
+
+        url, shutdown = _start_server(on_alert, secret=None)
+        try:
+            response = httpx.post(url, json=_ALERTMANAGER, timeout=2)
+            # triage はまだ終わっていない（ブロック中）のに応答が返っている
+            assert response.status_code == 202
+            assert started.wait(timeout=5)
+            assert not release.is_set()
+        finally:
+            release.set()
+            _wait_idle()
+            shutdown()
+
+    def test_invalid_content_length_returns_400(self):
+        url, shutdown = _start_server(lambda _a: _report(), secret=None)
+        port = int(url.rsplit(":", 1)[1].split("/")[0])
+        try:
+            # httpx は不正な Content-Length を送れないため生ソケットで送る
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(
+                    b"POST /webhook HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: abc\r\nConnection: close\r\n\r\n{}"
+                )
+                data = sock.recv(4096)
+        finally:
+            shutdown()
+        assert data.startswith(b"HTTP/1.0 400") or data.startswith(b"HTTP/1.1 400")
 
     def test_get_returns_405(self):
         url, shutdown = _start_server(lambda _a: _report(), secret=None)
@@ -208,3 +272,74 @@ class TestWebhookEndpoint:
         finally:
             shutdown()
         assert response.status_code == 405
+
+
+def _alert_for_queue() -> NormalizedAlert:
+    return NormalizedAlert(
+        source="alertmanager",
+        title="t",
+        description="d",
+        severity=None,
+        status="firing",
+    )
+
+
+class TestBindSecurity:
+    def test_loopback_hosts(self):
+        assert is_loopback_host("127.0.0.1")
+        assert is_loopback_host("::1")
+        assert is_loopback_host("localhost")
+
+    def test_non_loopback_hosts(self):
+        assert not is_loopback_host("0.0.0.0")  # noqa: S104
+        assert not is_loopback_host("192.168.1.10")
+        assert not is_loopback_host("example.com")
+        assert not is_loopback_host("")
+
+    def test_non_loopback_without_secret_is_rejected(self):
+        with pytest.raises(WebhookConfigError, match="OPS_AGENT_WEBHOOK_SECRET"):
+            validate_bind_security("0.0.0.0", None)  # noqa: S104
+
+    def test_empty_secret_counts_as_unset(self):
+        with pytest.raises(WebhookConfigError):
+            validate_bind_security("0.0.0.0", "")  # noqa: S104
+
+    def test_loopback_without_secret_warns(self):
+        assert validate_bind_security("127.0.0.1", None) is True
+
+    def test_secret_set_needs_no_warning(self):
+        assert validate_bind_security("0.0.0.0", "s3cret") is False  # noqa: S104
+        assert validate_bind_security("127.0.0.1", "s3cret") is False
+
+
+class TestClientKey:
+    def test_ignores_forwarded_for_by_default(self):
+        assert client_key("10.0.0.1", "1.2.3.4", trust_proxy=False) == "10.0.0.1"
+
+    def test_uses_last_forwarded_entry_when_trusted(self):
+        key = client_key("10.0.0.1", "6.6.6.6, 1.2.3.4", trust_proxy=True)
+        assert key == "1.2.3.4"
+
+    def test_falls_back_to_peer_without_header(self):
+        assert client_key("10.0.0.1", None, trust_proxy=True) == "10.0.0.1"
+
+
+class TestAlertWorker:
+    def test_submit_returns_false_when_queue_is_full(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def on_alert(_alert: NormalizedAlert) -> TriageReport:
+            started.set()
+            release.wait(timeout=10)
+            return _report()
+
+        worker = AlertWorker(on_alert, max_queue=1)
+        try:
+            assert worker.submit(_alert_for_queue()) is True
+            assert started.wait(timeout=5)  # 1件目は処理中でキューは空
+            assert worker.submit(_alert_for_queue()) is True  # キューに1件
+            assert worker.submit(_alert_for_queue()) is False  # 満杯
+        finally:
+            release.set()
+            worker.wait_idle()
