@@ -343,6 +343,7 @@ def webhook(
         secret=settings.webhook_secret,
         max_per_minute=settings.webhook_rate_limit,
         host=bind_host,
+        dedup_seconds=settings.webhook_dedup_seconds,
         port=settings.webhook_port,
         trust_proxy=settings.webhook_trust_proxy,
     )

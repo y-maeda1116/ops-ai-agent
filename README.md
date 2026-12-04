@@ -65,6 +65,7 @@ uv run ops-agent index                          # 反映後にインデックス
 | `OPS_AGENT_WEBHOOK_TRUST_PROXY` | - | `true` でレート制限のキーに `X-Forwarded-For` の末尾（信頼するプロキシが追記した値）を使う（既定: false。リバースプロキシ配下のみ有効化） |
 | `OPS_AGENT_WEBHOOK_PORT` | - | Webhook サーバのポート（既定: 8080） |
 | `OPS_AGENT_WEBHOOK_RATE_LIMIT` | - | Webhook の毎分リクエスト上限（既定: 30） |
+| `OPS_AGENT_WEBHOOK_DEDUP_SECONDS` | - | 同一アラート（fingerprint / labels のハッシュ）の再通知を無視する秒数（既定: 3600、0 で無効） |
 | `OPS_AGENT_PROMETHEUS_URL` | - | Prometheus のベースURL。設定すると triage エージェントが `get_metrics` ツール（PromQL 即時クエリ）を使えるようになる |
 | `OPS_AGENT_TICKET_SEVERITY_THRESHOLD` | critical | 自動起票する重要度しきい値（low/medium/high/critical） |
 | `OPS_AGENT_JIRA_BASE_URL` | - | Jira ベースURL（EMAIL/API_TOKEN/PROJECT_KEY と併せて設定で自動起票を有効化） |
@@ -73,7 +74,7 @@ uv run ops-agent index                          # 反映後にインデックス
 | `OPS_AGENT_JIRA_PROJECT_KEY` | - | 起票先プロジェクトキー |
 
 ※1: Slack機能を使う場合のみ。
-※2: ループバック（127.0.0.1 など）のみで受ける場合は未設定でも署名検証なしで動作します（警告を表示）。それ以外の bind ホストでは必須です。Webhook は受信後すぐに 202 を返し、triage は裏で非同期に実行します（結果は --notify の通知先と履歴で確認）。
+※2: ループバック（127.0.0.1 など）のみで受ける場合は未設定でも署名検証なしで動作します（警告を表示）。それ以外の bind ホストでは必須です。Webhook は受信後すぐに 202 を返し、triage は裏で非同期に実行します（結果は --notify の通知先と履歴で確認）。処理中の同一アラートの再送は 409、キュー満杯は 503（どちらも Retry-After 付きで再送可能）、処理済みの再送は 200（duplicate）です。
 
 ## アーキテクチャ
 

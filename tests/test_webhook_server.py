@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from ops_ai_agent.adapters.webhook_server import (
+    AlertDeduplicator,
     AlertWorker,
     SlidingWindowRateLimiter,
     WebhookConfigError,
@@ -63,9 +64,15 @@ def _start_server(
     *,
     secret: str | None = _SECRET,
     max_per_minute: int = 100,
+    deduplicator: AlertDeduplicator | None = None,
+    max_queue: int | None = None,
 ):
     handler_cls = create_handler(
-        on_alert, secret=secret, rate_limiter=SlidingWindowRateLimiter(max_per_minute)
+        on_alert,
+        secret=secret,
+        rate_limiter=SlidingWindowRateLimiter(max_per_minute),
+        deduplicator=deduplicator,
+        max_queue=max_queue if max_queue is not None else 100,
     )
     from http.server import ThreadingHTTPServer
 
@@ -185,7 +192,11 @@ class TestWebhookEndpoint:
         finally:
             shutdown()
         assert response.status_code == 202
-        assert response.json() == {"status": "accepted"}
+        assert response.json() == {
+            "status": "accepted",
+            "accepted": ["HighErrorRate"],
+            "skipped": [],
+        }
         assert received[0].title == "HighErrorRate"
 
     def test_invalid_json_returns_400(self):
@@ -388,3 +399,292 @@ class TestAlertWorker:
 
 def test_client_key_ignores_non_ip_forwarded_value():
     assert client_key("10.0.0.1", "not-an-ip", trust_proxy=True) == "10.0.0.1"
+
+
+def _group(*items: tuple[str, str]) -> dict:
+    return {
+        "alerts": [
+            {
+                "status": status,
+                "labels": {"alertname": name, "severity": "critical"},
+                "annotations": {"description": name},
+            }
+            for name, status in items
+        ]
+    }
+
+
+class TestAlertDeduplicator:
+    def test_first_claims_then_pending_then_duplicate(self):
+        dedup = AlertDeduplicator(60, clock=lambda: 100.0)
+        status, token = dedup.claim("k")
+        assert status == "claimed"
+        assert token is not None
+        assert dedup.claim("k") == ("pending", None)
+        dedup.complete("k", token)
+        assert dedup.claim("k") == ("duplicate", None)
+
+    def test_expires_after_ttl(self):
+        now = 100.0
+        dedup = AlertDeduplicator(60, clock=lambda: now)
+        assert dedup.claim("k")[0] == "claimed"
+        now = 161.0
+        assert dedup.claim("k")[0] == "claimed"
+
+    def test_forget_allows_reprocessing(self):
+        dedup = AlertDeduplicator(60, clock=lambda: 100.0)
+        _, token = dedup.claim("k")
+        dedup.forget("k", token)
+        assert dedup.claim("k")[0] == "claimed"
+
+    def test_forget_with_foreign_token_keeps_record(self):
+        now = 100.0
+        dedup = AlertDeduplicator(60, clock=lambda: now)
+        _, old_token = dedup.claim("k")
+        now = 161.0  # 最初の記録が失効し、別リクエストが確保して成功する
+        _, new_token = dedup.claim("k")
+        dedup.complete("k", new_token)
+        dedup.forget("k", old_token)  # 古い試行の失敗
+        assert dedup.claim("k") == ("duplicate", None)
+
+    def test_reset_clears_even_completed_record(self):
+        dedup = AlertDeduplicator(60, clock=lambda: 100.0)
+        _, token = dedup.claim("k")
+        dedup.complete("k", token)
+        dedup.reset("k")
+        assert dedup.claim("k")[0] == "claimed"
+
+    def test_zero_ttl_disables(self):
+        dedup = AlertDeduplicator(0)
+        assert dedup.claim("k")[0] == "claimed"
+        assert dedup.claim("k")[0] == "claimed"
+
+    def test_keys_are_isolated(self):
+        dedup = AlertDeduplicator(60, clock=lambda: 100.0)
+        assert dedup.claim("a")[0] == "claimed"
+        assert dedup.claim("b")[0] == "claimed"
+
+
+class TestGroupedAlerts:
+    def test_all_firing_alerts_in_group_are_triaged(self):
+        received: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            received.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(on_alert, secret=None)
+        try:
+            response = httpx.post(url, json=_group(("A", "firing"), ("B", "firing")))
+            _wait_idle()
+        finally:
+            shutdown()
+        assert response.status_code == 202
+        assert received == ["A", "B"]
+        assert response.json()["accepted"] == ["A", "B"]
+
+    def test_resolved_alerts_are_skipped_without_triage(self):
+        received: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            received.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(on_alert, secret=None)
+        try:
+            response = httpx.post(url, json=_group(("A", "resolved"), ("B", "firing")))
+            _wait_idle()
+        finally:
+            shutdown()
+        assert response.status_code == 202
+        assert received == ["B"]
+        assert response.json()["skipped"] == [{"title": "A", "reason": "resolved"}]
+
+    def test_resolved_only_payload_returns_200_without_calling_on_alert(self):
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(on_alert, secret=None)
+        try:
+            response = httpx.post(url, json=_group(("A", "resolved")))
+            _wait_idle()
+        finally:
+            shutdown()
+        assert response.status_code == 200
+        assert calls == []
+        assert response.json() == {
+            "status": "ignored",
+            "accepted": [],
+            "skipped": [{"title": "A", "reason": "resolved"}],
+        }
+
+    def test_resend_is_deduplicated(self):
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        try:
+            first = httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()  # triage 完了で completed になる
+            second = httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
+        finally:
+            shutdown()
+        assert calls == ["A"]
+        assert first.status_code == 202
+        assert first.json()["accepted"] == ["A"]
+        assert second.status_code == 200
+        assert second.json()["skipped"] == [{"title": "A", "reason": "duplicate"}]
+
+    def test_failed_alert_is_retried_on_resend_but_succeeded_one_is_not(self):
+        calls: list[str] = []
+        fail = {"B": True}
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            if fail.get(alert.title):
+                msg = "boom"
+                raise RuntimeError(msg)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        try:
+            body = _group(("A", "firing"), ("B", "firing"))
+            first = httpx.post(url, json=body)
+            _wait_idle()  # B の失敗で確保が解放される
+            fail["B"] = False
+            second = httpx.post(url, json=body)
+            _wait_idle()
+            third = httpx.post(url, json=body)
+        finally:
+            shutdown()
+        assert first.status_code == 202
+        assert second.status_code == 202
+        assert second.json()["accepted"] == ["B"]
+        assert second.json()["skipped"] == [{"title": "A", "reason": "duplicate"}]
+        assert third.status_code == 200
+        assert calls == ["A", "B", "B"]
+
+    def test_resolved_then_refire_is_triaged_again(self):
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        try:
+            httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
+            httpx.post(url, json=_group(("A", "resolved")))
+            third = httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
+        finally:
+            shutdown()
+        assert third.status_code == 202
+        assert third.json()["accepted"] == ["A"]
+        assert calls == ["A", "A"]
+
+    def test_resend_while_pending_returns_retryable_409(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            started.set()
+            release.wait(timeout=5)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        try:
+            # 202 は triage の完了を待たずに返る（処理中のまま）
+            first = httpx.post(url, json=_group(("A", "firing")), timeout=10)
+            assert started.wait(timeout=5)
+            second = httpx.post(url, json=_group(("A", "firing")))
+            release.set()
+            _wait_idle()
+            third = httpx.post(url, json=_group(("A", "firing")))
+        finally:
+            release.set()
+            shutdown()
+        assert first.status_code == 202
+        assert second.status_code == 409
+        assert second.headers["Retry-After"]
+        assert second.json()["skipped"] == [{"title": "A", "reason": "pending"}]
+        # 処理が終わると completed になり、以後の再送は重複扱い
+        assert third.status_code == 200
+        assert third.json()["skipped"] == [{"title": "A", "reason": "duplicate"}]
+        assert calls == ["A"]
+
+    def test_resend_after_failure_during_pending_window_is_not_lost(self):
+        """処理中に失敗しても記録が残らず、次の再送で再処理される。"""
+        attempts: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            attempts.append(alert.title)
+            if len(attempts) == 1:
+                msg = "boom"
+                raise RuntimeError(msg)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        try:
+            httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
+            retry = httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
+        finally:
+            shutdown()
+        assert retry.status_code == 202
+        assert attempts == ["A", "A"]
+
+    def test_queue_full_releases_claim_and_returns_503(self):
+        release = threading.Event()
+        started = threading.Event()
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            started.set()
+            release.wait(timeout=5)
+            return _report()
+
+        dedup = AlertDeduplicator(3600)
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=dedup, max_queue=1
+        )
+        try:
+            httpx.post(url, json=_group(("A", "firing")))
+            assert started.wait(timeout=5)  # A は処理中でキューは空
+            httpx.post(url, json=_group(("B", "firing")))  # キューに1件
+            full = httpx.post(url, json=_group(("C", "firing")))
+            release.set()
+            _wait_idle()
+            resend = httpx.post(url, json=_group(("C", "firing")))
+            _wait_idle()
+        finally:
+            release.set()
+            shutdown()
+        assert full.status_code == 503
+        assert full.headers["Retry-After"]
+        assert full.json()["skipped"] == [{"title": "C", "reason": "queue full"}]
+        # 積めなかった C は確保が外れ、再送で処理される
+        assert resend.status_code == 202
+        assert calls == ["A", "B", "C"]
