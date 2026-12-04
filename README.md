@@ -62,6 +62,7 @@ uv run ops-agent index                          # 反映後にインデックス
 | `OPS_AGENT_WEBHOOK_SECRET` | ※2 | Webhook 署名検証用シークレット（`X-Signature: sha256=<HMAC>`） |
 | `OPS_AGENT_WEBHOOK_PORT` | - | Webhook サーバのポート（既定: 8080） |
 | `OPS_AGENT_WEBHOOK_RATE_LIMIT` | - | Webhook の毎分リクエスト上限（既定: 30） |
+| `OPS_AGENT_WEBHOOK_DEDUP_SECONDS` | - | 同一アラート（fingerprint / labels のハッシュ）の再通知を無視する秒数（既定: 3600、0 で無効） |
 | `OPS_AGENT_PROMETHEUS_URL` | - | Prometheus のベースURL。設定すると triage エージェントが `get_metrics` ツール（PromQL 即時クエリ）を使えるようになる |
 | `OPS_AGENT_TICKET_SEVERITY_THRESHOLD` | critical | 自動起票する重要度しきい値（low/medium/high/critical） |
 | `OPS_AGENT_JIRA_BASE_URL` | - | Jira ベースURL（EMAIL/API_TOKEN/PROJECT_KEY と併せて設定で自動起票を有効化） |

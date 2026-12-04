@@ -320,6 +320,7 @@ def webhook(
         on_alert,
         secret=settings.webhook_secret,
         max_per_minute=settings.webhook_rate_limit,
+        dedup_seconds=settings.webhook_dedup_seconds,
         port=settings.webhook_port,
     )
 
