@@ -230,33 +230,54 @@ def _group(*items: tuple[str, str]) -> dict:
 
 
 class TestAlertDeduplicator:
-    def test_first_is_new_second_is_duplicate(self):
+    def test_first_claims_then_pending_then_duplicate(self):
         dedup = AlertDeduplicator(60, clock=lambda: 100.0)
-        assert dedup.is_duplicate("k") is False
-        assert dedup.is_duplicate("k") is True
+        status, token = dedup.claim("k")
+        assert status == "claimed"
+        assert token is not None
+        assert dedup.claim("k") == ("pending", None)
+        dedup.complete("k", token)
+        assert dedup.claim("k") == ("duplicate", None)
 
     def test_expires_after_ttl(self):
         now = 100.0
         dedup = AlertDeduplicator(60, clock=lambda: now)
-        assert dedup.is_duplicate("k") is False
+        assert dedup.claim("k")[0] == "claimed"
         now = 161.0
-        assert dedup.is_duplicate("k") is False
+        assert dedup.claim("k")[0] == "claimed"
 
     def test_forget_allows_reprocessing(self):
         dedup = AlertDeduplicator(60, clock=lambda: 100.0)
-        dedup.is_duplicate("k")
-        dedup.forget("k")
-        assert dedup.is_duplicate("k") is False
+        _, token = dedup.claim("k")
+        dedup.forget("k", token)
+        assert dedup.claim("k")[0] == "claimed"
+
+    def test_forget_with_foreign_token_keeps_record(self):
+        now = 100.0
+        dedup = AlertDeduplicator(60, clock=lambda: now)
+        _, old_token = dedup.claim("k")
+        now = 161.0  # 最初の記録が失効し、別リクエストが確保して成功する
+        _, new_token = dedup.claim("k")
+        dedup.complete("k", new_token)
+        dedup.forget("k", old_token)  # 古い試行の失敗
+        assert dedup.claim("k") == ("duplicate", None)
+
+    def test_reset_clears_even_completed_record(self):
+        dedup = AlertDeduplicator(60, clock=lambda: 100.0)
+        _, token = dedup.claim("k")
+        dedup.complete("k", token)
+        dedup.reset("k")
+        assert dedup.claim("k")[0] == "claimed"
 
     def test_zero_ttl_disables(self):
         dedup = AlertDeduplicator(0)
-        assert dedup.is_duplicate("k") is False
-        assert dedup.is_duplicate("k") is False
+        assert dedup.claim("k")[0] == "claimed"
+        assert dedup.claim("k")[0] == "claimed"
 
     def test_keys_are_isolated(self):
         dedup = AlertDeduplicator(60, clock=lambda: 100.0)
-        assert dedup.is_duplicate("a") is False
-        assert dedup.is_duplicate("b") is False
+        assert dedup.claim("a")[0] == "claimed"
+        assert dedup.claim("b")[0] == "claimed"
 
 
 class TestGroupedAlerts:
@@ -355,3 +376,78 @@ class TestGroupedAlerts:
         assert first.status_code == 502
         assert second.status_code == 200
         assert calls == ["A", "B", "B"]
+
+    def test_failure_response_includes_processed_and_skipped(self):
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            if alert.title == "B":
+                msg = "boom"
+                raise RuntimeError(msg)
+            return _report()
+
+        url, shutdown = _start_server(on_alert, secret=None)
+        try:
+            response = httpx.post(
+                url,
+                json=_group(("A", "firing"), ("B", "firing"), ("C", "resolved")),
+            )
+        finally:
+            shutdown()
+        body = response.json()
+        assert response.status_code == 502
+        assert len(body["processed"]) == 1
+        assert body["skipped"] == [{"title": "C", "reason": "resolved"}]
+
+    def test_resolved_then_refire_is_triaged_again(self):
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        try:
+            httpx.post(url, json=_group(("A", "firing")))
+            httpx.post(url, json=_group(("A", "resolved")))
+            third = httpx.post(url, json=_group(("A", "firing")))
+        finally:
+            shutdown()
+        assert third.status_code == 200
+        assert len(third.json()["processed"]) == 1
+        assert calls == ["A", "A"]
+
+    def test_resend_while_pending_returns_retryable_409(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            started.set()
+            release.wait(timeout=5)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        results: dict[str, httpx.Response] = {}
+        first = threading.Thread(
+            target=lambda: results.update(
+                first=httpx.post(url, json=_group(("A", "firing")), timeout=10)
+            )
+        )
+        try:
+            first.start()
+            assert started.wait(timeout=5)
+            second = httpx.post(url, json=_group(("A", "firing")))
+            release.set()
+            first.join(timeout=5)
+        finally:
+            release.set()
+            shutdown()
+        assert second.status_code == 409
+        assert second.headers["Retry-After"]
+        assert second.json()["skipped"] == [{"title": "A", "reason": "pending"}]
+        assert results["first"].status_code == 200
+        assert calls == ["A"]

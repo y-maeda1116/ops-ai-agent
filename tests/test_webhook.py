@@ -178,3 +178,26 @@ def test_is_resolved_covers_resolved_and_ok():
 
 def test_alert_key_falls_back_to_source_and_title():
     assert alert_key(_normalized("firing")) == "grafana:t"
+
+
+def test_pagerduty_fingerprint_uses_incident_id():
+    (alert,) = parse_alert_payload(_PAGERDUTY)
+    assert alert.fingerprint == "pagerduty:PT123"
+    other = {"incident": {**_PAGERDUTY["incident"], "id": "PT999"}}
+    (same_title,) = parse_alert_payload(other)
+    assert alert_key(alert) != alert_key(same_title)
+
+
+def test_grafana_fingerprint_uses_rule_id():
+    (alert,) = parse_alert_payload(_GRAFANA)
+    assert alert.fingerprint == "grafana:1"
+    renamed = {**_GRAFANA, "ruleName": "other", "ruleId": 2}
+    (other,) = parse_alert_payload(renamed)
+    assert alert_key(alert) != alert_key(other)
+    (resolved,) = parse_alert_payload({**_GRAFANA, "state": "ok"})
+    assert alert_key(alert) == alert_key(resolved)
+
+
+def test_grafana_without_rule_id_falls_back_to_title():
+    (alert,) = parse_alert_payload({"ruleName": "x", "state": "alerting"})
+    assert alert.fingerprint is None

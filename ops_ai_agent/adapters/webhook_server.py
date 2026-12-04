@@ -5,19 +5,22 @@ import hmac
 import json
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Literal
 
 from ops_ai_agent.domain.models import TriageReport
 from ops_ai_agent.domain.webhook import (
     NormalizedAlert,
-    WebhookPayloadError,
     alert_key,
     is_resolved,
     parse_alert_payload,
 )
 
 _MAX_BODY_BYTES = 1_000_000
+
+ClaimStatus = Literal["claimed", "pending", "duplicate"]
 
 
 def verify_signature(body: bytes, header: str | None, secret: str) -> bool:
@@ -51,30 +54,60 @@ class SlidingWindowRateLimiter:
 
 
 class AlertDeduplicator:
-    """同一アラートの再通知（repeat_interval など）を一定時間抑止する。"""
+    """同一アラートの再通知（repeat_interval など）を一定時間抑止する。
+
+    処理中（pending）と処理完了（done）を区別する。各クレームにはオーナー
+    トークンを持たせ、失敗時の forget は自分のクレームのときだけ記録を消す。
+    """
 
     def __init__(
         self, ttl_seconds: float, clock: Callable[[], float] = time.monotonic
     ) -> None:
         self._ttl = ttl_seconds
         self._clock = clock
-        self._seen: dict[str, float] = {}
+        # key -> (記録時刻, オーナートークン, 完了済みか)
+        self._seen: dict[str, tuple[float, str, bool]] = {}
         self._lock = threading.Lock()
 
-    def is_duplicate(self, key: str) -> bool:
-        """未処理なら処理済みとして記録して False、窓内の再送なら True を返す。"""
+    def claim(self, key: str) -> tuple[ClaimStatus, str | None]:
+        """キーを確保する。(状態, オーナートークン) を返す。
+
+        claimed: 新規に確保した（トークン付き。処理後に complete / forget を呼ぶ）
+        pending: 別の処理が実行中（再試行可能な非 2xx を返すこと）
+        duplicate: 窓内に処理済み
+        """
         if self._ttl <= 0:
-            return False
+            return "claimed", None
         now = self._clock()
         with self._lock:
-            self._seen = {k: t for k, t in self._seen.items() if now - t < self._ttl}
-            if key in self._seen:
-                return True
-            self._seen[key] = now
-            return False
+            self._seen = {k: v for k, v in self._seen.items() if now - v[0] < self._ttl}
+            entry = self._seen.get(key)
+            if entry is not None:
+                return ("duplicate" if entry[2] else "pending"), None
+            token = uuid.uuid4().hex
+            self._seen[key] = (now, token, False)
+            return "claimed", token
 
-    def forget(self, key: str) -> None:
-        """処理に失敗したアラートを記録から外し、再送で再処理できるようにする。"""
+    def complete(self, key: str, token: str | None) -> None:
+        """自分のクレームを処理完了にする（以後の再送は duplicate になる）。"""
+        if token is None:
+            return
+        with self._lock:
+            entry = self._seen.get(key)
+            if entry is not None and entry[1] == token:
+                self._seen[key] = (entry[0], token, True)
+
+    def forget(self, key: str, token: str | None) -> None:
+        """処理に失敗した自分のクレームだけを外し、再送で再処理できるようにする。"""
+        if token is None:
+            return
+        with self._lock:
+            entry = self._seen.get(key)
+            if entry is not None and entry[1] == token:
+                del self._seen[key]
+
+    def reset(self, key: str) -> None:
+        """復旧通知で記録を無条件に消す（再発を握りつぶさない）。"""
         with self._lock:
             self._seen.pop(key, None)
 
@@ -110,44 +143,67 @@ def create_handler(
                 if not isinstance(payload, dict):
                     raise ValueError("top-level must be an object")
                 alerts = parse_alert_payload(payload)
-            except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-                self._send_json(400, {"error": "unrecognized payload"})
-                return
-            except WebhookPayloadError:
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                # WebhookPayloadError は ValueError の子なのでここで捕捉される
                 self._send_json(400, {"error": "unrecognized payload"})
                 return
             reports: list[dict[str, object]] = []
             skipped: list[dict[str, str]] = []
             failed = False
+            pending = False
             for alert in alerts:
+                key = alert_key(alert)
                 if is_resolved(alert):
+                    # 復旧時は記録を消し、同一 fingerprint の再発を握りつぶさない
+                    dedup.reset(key)
                     skipped.append({"title": alert.title, "reason": "resolved"})
                     continue
-                key = alert_key(alert)
-                if dedup.is_duplicate(key):
+                status, token = dedup.claim(key)
+                if status == "duplicate":
                     skipped.append({"title": alert.title, "reason": "duplicate"})
+                    continue
+                if status == "pending":
+                    # 処理中は成功扱いにせず、送信元が再送できるよう非 2xx にする
+                    skipped.append({"title": alert.title, "reason": "pending"})
+                    pending = True
                     continue
                 try:
                     report = on_alert(alert)
                 except Exception:
                     # 内部エラーの詳細は漏らさず、サーバログにのみ記録する
                     self.log_error("triage failed")
-                    dedup.forget(key)
+                    dedup.forget(key, token)
                     failed = True
                     continue
+                dedup.complete(key, token)
                 reports.append(report.model_dump(mode="json"))
+            result: dict[str, object] = {"processed": reports, "skipped": skipped}
             if failed:
                 # 再送時は成功済みが重複排除され、失敗分だけ再処理される
-                self._send_json(502, {"error": "triage failed"})
+                self._send_json(502, {"error": "triage failed", **result})
                 return
-            self._send_json(200, {"processed": reports, "skipped": skipped})
+            if pending:
+                self._send_json(
+                    409,
+                    {"error": "alert is being processed, retry later", **result},
+                    {"Retry-After": "5"},
+                )
+                return
+            self._send_json(200, result)
 
         def do_GET(self) -> None:  # noqa: N802
             self.send_error(405)
 
-        def _send_json(self, status: int, payload: dict[str, object]) -> None:
+        def _send_json(
+            self,
+            status: int,
+            payload: dict[str, object],
+            headers: dict[str, str] | None = None,
+        ) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

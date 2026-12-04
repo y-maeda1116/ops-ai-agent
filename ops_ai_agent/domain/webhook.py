@@ -125,6 +125,22 @@ def _alertmanager_fingerprint(
     return f"alertmanager:{digest}"
 
 
+def _pagerduty_fingerprint(incident: dict[str, object]) -> str | None:
+    """インシデント ID（なければ番号）。タイトル重複で別件を潰さないための安定キー。"""
+    given = incident.get("id") or incident.get("incident_number")
+    return f"pagerduty:{given}" if given else None
+
+
+def _grafana_fingerprint(payload: dict[str, object]) -> str | None:
+    """アラートルール ID（組織 ID があれば併用）。"""
+    rule_id = payload.get("ruleId")
+    if rule_id is None or rule_id == "":
+        return None
+    org_id = payload.get("orgId")
+    prefix = f"grafana:{org_id}:" if org_id not in (None, "") else "grafana:"
+    return f"{prefix}{rule_id}"
+
+
 def _parse_pagerduty(payload: dict[str, object]) -> NormalizedAlert:
     incident = _as_dict(payload["incident"])
     # PagerDuty の urgency (high/low) をそのまま重要度として扱う
@@ -134,6 +150,7 @@ def _parse_pagerduty(payload: dict[str, object]) -> NormalizedAlert:
         description=str(incident.get("summary") or incident.get("title") or ""),
         severity=_opt_severity(incident.get("urgency")),
         status=str(incident.get("status") or "unknown"),
+        fingerprint=_pagerduty_fingerprint(incident),
     )
 
 
@@ -146,6 +163,7 @@ def _parse_grafana(payload: dict[str, object]) -> NormalizedAlert:
         description=str(payload.get("message") or title),
         severity=None,
         status=str(payload.get("state") or "unknown"),
+        fingerprint=_grafana_fingerprint(payload),
     )
 
 
