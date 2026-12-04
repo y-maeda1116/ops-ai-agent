@@ -125,6 +125,47 @@ class TestSlidingWindowRateLimiter:
         assert limiter.allow("ip1") is True
         assert limiter.allow("ip2") is True
 
+    def test_concurrent_requests_do_not_exceed_limit(self):
+        limiter = SlidingWindowRateLimiter(10, clock=lambda: 100.0)
+        results: list[bool] = []
+
+        def hit() -> None:
+            results.append(limiter.allow("ip1"))
+
+        threads = [threading.Thread(target=hit) for _ in range(50)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert results.count(True) == 10
+
+    def test_expired_keys_are_swept(self):
+        now = 100.0
+        limiter = SlidingWindowRateLimiter(5, clock=lambda: now)
+        for i in range(20):
+            limiter.allow(f"spoofed-{i}")
+        now = 300.0
+        limiter.allow("real")
+        assert list(limiter._hits) == ["real"]
+
+
+class TestIPv6Server:
+    def test_ipv6_loopback_binds(self):
+        from ops_ai_agent.adapters.webhook_server import _ThreadingHTTPServerV6
+
+        try:
+            server = _ThreadingHTTPServerV6(
+                ("::1", 0),
+                create_handler(
+                    lambda a: _report(),
+                    secret=None,
+                    rate_limiter=SlidingWindowRateLimiter(10),
+                ),
+            )
+        except OSError:
+            pytest.skip("IPv6 loopback unavailable")
+        server.server_close()
+
 
 class TestWebhookEndpoint:
     def test_valid_request_returns_report(self):
@@ -343,3 +384,7 @@ class TestAlertWorker:
         finally:
             release.set()
             worker.wait_idle()
+
+
+def test_client_key_ignores_non_ip_forwarded_value():
+    assert client_key("10.0.0.1", "not-an-ip", trust_proxy=True) == "10.0.0.1"

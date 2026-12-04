@@ -6,6 +6,7 @@ import ipaddress
 import json
 import logging
 import queue
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -38,6 +39,19 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+class _ThreadingHTTPServerV6(ThreadingHTTPServer):
+    """IPv6 アドレス（::1 など）で bind するためのサーバ。"""
+
+    address_family = socket.AF_INET6
+
+
+def _is_ipv6_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).version == 6
+    except ValueError:
+        return False
+
+
 def validate_bind_security(host: str, secret: str | None) -> bool:
     """bind 先とシークレットの組み合わせを検証する。
 
@@ -62,8 +76,11 @@ def client_key(peer_ip: str, forwarded_for: str | None, *, trust_proxy: bool) ->
     """
     if trust_proxy and forwarded_for:
         last = forwarded_for.split(",")[-1].strip()
-        if last:
-            return last
+        try:
+            ipaddress.ip_address(last)
+        except ValueError:
+            return peer_ip  # IP として不正な値はキーにしない
+        return last
     return peer_ip
 
 
@@ -120,17 +137,29 @@ class SlidingWindowRateLimiter:
         self._max = max_per_minute
         self._clock = clock
         self._hits: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+        self._last_sweep = clock()
 
     def allow(self, key: str) -> bool:
-        now = self._clock()
-        window_start = now - 60.0
-        hits = [t for t in self._hits.get(key, []) if t > window_start]
-        if len(hits) >= self._max:
+        # 接続ごとにスレッドが動くため、読み取りと更新を原子的に行う
+        with self._lock:
+            now = self._clock()
+            window_start = now - 60.0
+            self._sweep(now, window_start)
+            hits = [t for t in self._hits.get(key, []) if t > window_start]
+            if len(hits) >= self._max:
+                self._hits[key] = hits
+                return False
+            hits.append(now)
             self._hits[key] = hits
-            return False
-        hits.append(now)
-        self._hits[key] = hits
-        return True
+            return True
+
+    def _sweep(self, now: float, window_start: float) -> None:
+        """窓を過ぎたキーを定期的に捨てる（キー数の無制限な増加を防ぐ）。"""
+        if now - self._last_sweep < 60.0:
+            return
+        self._last_sweep = now
+        self._hits = {k: v for k, v in self._hits.items() if v and v[-1] > window_start}
 
 
 def create_handler(
@@ -230,6 +259,7 @@ def run_webhook_server(
         rate_limiter=SlidingWindowRateLimiter(max_per_minute),
         trust_proxy=trust_proxy,
     )
-    server = ThreadingHTTPServer((host, port), handler_cls)
+    server_cls = _ThreadingHTTPServerV6 if _is_ipv6_host(host) else ThreadingHTTPServer
+    server = server_cls((host, port), handler_cls)
     server.serve_forever()
     return server  # pragma: no cover（serve_forever が戻らないため）
