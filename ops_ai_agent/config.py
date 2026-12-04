@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     webhook_secret: str | None = Field(
         default=None, validation_alias="OPS_AGENT_WEBHOOK_SECRET"
     )
+    webhook_host: str = Field(
+        default="127.0.0.1", validation_alias="OPS_AGENT_WEBHOOK_HOST"
+    )
+    webhook_trust_proxy: bool = Field(
+        default=False, validation_alias="OPS_AGENT_WEBHOOK_TRUST_PROXY"
+    )
     webhook_port: int = Field(default=8080, validation_alias="OPS_AGENT_WEBHOOK_PORT")
     webhook_rate_limit: int = Field(
         default=30, validation_alias="OPS_AGENT_WEBHOOK_RATE_LIMIT"

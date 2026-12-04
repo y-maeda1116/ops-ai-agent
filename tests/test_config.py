@@ -14,6 +14,8 @@ def test_settings_defaults(tmp_path, monkeypatch):
     assert settings.max_iterations == 12
     assert settings.max_retries == 2
     assert settings.webhook_secret is None
+    assert settings.webhook_host == "127.0.0.1"
+    assert settings.webhook_trust_proxy is False
     assert settings.webhook_port == 8080
     assert settings.webhook_rate_limit == 30
     assert settings.prometheus_url is None
@@ -28,6 +30,8 @@ def test_settings_env_overrides(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OPS_AGENT_MODEL", "claude-sonnet-5-5")
     monkeypatch.setenv("OPS_AGENT_MAX_ITERATIONS", "5")
+    monkeypatch.setenv("OPS_AGENT_WEBHOOK_HOST", "0.0.0.0")  # noqa: S104
+    monkeypatch.setenv("OPS_AGENT_WEBHOOK_TRUST_PROXY", "true")
     monkeypatch.setenv("OPS_AGENT_MAX_RETRIES", "5")
     monkeypatch.setenv("OPS_AGENT_WEBHOOK_SECRET", "whsec-test")
     monkeypatch.setenv("OPS_AGENT_WEBHOOK_PORT", "9090")
@@ -41,6 +45,8 @@ def test_settings_env_overrides(tmp_path, monkeypatch):
     assert settings.max_iterations == 5
     assert settings.max_retries == 5
     assert settings.webhook_secret == "whsec-test"
+    assert settings.webhook_host == "0.0.0.0"  # noqa: S104
+    assert settings.webhook_trust_proxy is True
     assert settings.webhook_port == 9090
     assert settings.webhook_rate_limit == 60
     assert settings.prometheus_url == "http://prometheus:9090"

@@ -3,15 +3,22 @@
 import hashlib
 import hmac
 import json
+import socket
 import threading
 from collections.abc import Callable
 
 import httpx
+import pytest
 
 from ops_ai_agent.adapters.webhook_server import (
     AlertDeduplicator,
+    AlertWorker,
     SlidingWindowRateLimiter,
+    WebhookConfigError,
+    client_key,
     create_handler,
+    is_loopback_host,
+    validate_bind_security,
     verify_signature,
 )
 from ops_ai_agent.domain.models import TriageReport
@@ -44,20 +51,33 @@ def _report() -> TriageReport:
     )
 
 
+_worker: AlertWorker | None = None
+
+
+def _wait_idle() -> None:
+    assert _worker is not None
+    _worker.wait_idle()
+
+
 def _start_server(
     on_alert: Callable[[NormalizedAlert], TriageReport],
     *,
     secret: str | None = _SECRET,
     max_per_minute: int = 100,
     deduplicator: AlertDeduplicator | None = None,
+    max_queue: int | None = None,
 ):
     handler_cls = create_handler(
         on_alert,
         secret=secret,
         rate_limiter=SlidingWindowRateLimiter(max_per_minute),
         deduplicator=deduplicator,
+        max_queue=max_queue if max_queue is not None else 100,
     )
     from http.server import ThreadingHTTPServer
+
+    global _worker  # noqa: PLW0603
+    _worker = handler_cls.worker  # type: ignore[attr-defined]
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -112,6 +132,47 @@ class TestSlidingWindowRateLimiter:
         assert limiter.allow("ip1") is True
         assert limiter.allow("ip2") is True
 
+    def test_concurrent_requests_do_not_exceed_limit(self):
+        limiter = SlidingWindowRateLimiter(10, clock=lambda: 100.0)
+        results: list[bool] = []
+
+        def hit() -> None:
+            results.append(limiter.allow("ip1"))
+
+        threads = [threading.Thread(target=hit) for _ in range(50)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert results.count(True) == 10
+
+    def test_expired_keys_are_swept(self):
+        now = 100.0
+        limiter = SlidingWindowRateLimiter(5, clock=lambda: now)
+        for i in range(20):
+            limiter.allow(f"spoofed-{i}")
+        now = 300.0
+        limiter.allow("real")
+        assert list(limiter._hits) == ["real"]
+
+
+class TestIPv6Server:
+    def test_ipv6_loopback_binds(self):
+        from ops_ai_agent.adapters.webhook_server import _ThreadingHTTPServerV6
+
+        try:
+            server = _ThreadingHTTPServerV6(
+                ("::1", 0),
+                create_handler(
+                    lambda a: _report(),
+                    secret=None,
+                    rate_limiter=SlidingWindowRateLimiter(10),
+                ),
+            )
+        except OSError:
+            pytest.skip("IPv6 loopback unavailable")
+        server.server_close()
+
 
 class TestWebhookEndpoint:
     def test_valid_request_returns_report(self):
@@ -127,12 +188,15 @@ class TestWebhookEndpoint:
             response = httpx.post(
                 url, content=body, headers={"X-Signature": _sign(body)}
             )
+            _wait_idle()
         finally:
             shutdown()
-        assert response.status_code == 200
-        payload = response.json()
-        assert payload["processed"][0]["summary"] == "要約"
-        assert payload["skipped"] == []
+        assert response.status_code == 202
+        assert response.json() == {
+            "status": "accepted",
+            "accepted": ["HighErrorRate"],
+            "skipped": [],
+        }
         assert received[0].title == "HighErrorRate"
 
     def test_invalid_json_returns_400(self):
@@ -182,30 +246,76 @@ class TestWebhookEndpoint:
             response = httpx.post(url, json=_ALERTMANAGER)
         finally:
             shutdown()
-        assert response.status_code == 200
+        assert response.status_code == 202
 
     def test_rate_limit_returns_429(self):
         url, shutdown = _start_server(
             lambda _a: _report(), secret=None, max_per_minute=1
         )
         try:
-            assert httpx.post(url, json=_ALERTMANAGER).status_code == 200
+            assert httpx.post(url, json=_ALERTMANAGER).status_code == 202
             assert httpx.post(url, json=_ALERTMANAGER).status_code == 429
         finally:
             shutdown()
 
-    def test_triage_failure_returns_502_without_details(self):
-        def on_alert(_alert: NormalizedAlert) -> TriageReport:
-            msg = "APIキー sk-xxx が無効"
-            raise RuntimeError(msg)
+    def test_triage_failure_does_not_leak_details_and_worker_survives(self):
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            if len(calls) == 1:
+                msg = "APIキー sk-xxx が無効"
+                raise RuntimeError(msg)
+            return _report()
 
         url, shutdown = _start_server(on_alert, secret=None)
         try:
-            response = httpx.post(url, json=_ALERTMANAGER)
+            first = httpx.post(url, json=_ALERTMANAGER)
+            second = httpx.post(url, json=_ALERTMANAGER)
+            _wait_idle()
         finally:
             shutdown()
-        assert response.status_code == 502
-        assert "sk-xxx" not in response.text
+        # 受信側には失敗が影響せず 202、失敗後もワーカーは次の処理を続ける
+        assert first.status_code == 202
+        assert "sk-xxx" not in first.text
+        assert second.status_code == 202
+        assert len(calls) == 2
+
+    def test_response_does_not_wait_for_triage(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def on_alert(_alert: NormalizedAlert) -> TriageReport:
+            started.set()
+            release.wait(timeout=10)
+            return _report()
+
+        url, shutdown = _start_server(on_alert, secret=None)
+        try:
+            response = httpx.post(url, json=_ALERTMANAGER, timeout=2)
+            # triage はまだ終わっていない（ブロック中）のに応答が返っている
+            assert response.status_code == 202
+            assert started.wait(timeout=5)
+            assert not release.is_set()
+        finally:
+            release.set()
+            _wait_idle()
+            shutdown()
+
+    def test_invalid_content_length_returns_400(self):
+        url, shutdown = _start_server(lambda _a: _report(), secret=None)
+        port = int(url.rsplit(":", 1)[1].split("/")[0])
+        try:
+            # httpx は不正な Content-Length を送れないため生ソケットで送る
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(
+                    b"POST /webhook HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: abc\r\nConnection: close\r\n\r\n{}"
+                )
+                data = sock.recv(4096)
+        finally:
+            shutdown()
+        assert data.startswith(b"HTTP/1.0 400") or data.startswith(b"HTTP/1.1 400")
 
     def test_get_returns_405(self):
         url, shutdown = _start_server(lambda _a: _report(), secret=None)
@@ -214,6 +324,81 @@ class TestWebhookEndpoint:
         finally:
             shutdown()
         assert response.status_code == 405
+
+
+def _alert_for_queue() -> NormalizedAlert:
+    return NormalizedAlert(
+        source="alertmanager",
+        title="t",
+        description="d",
+        severity=None,
+        status="firing",
+    )
+
+
+class TestBindSecurity:
+    def test_loopback_hosts(self):
+        assert is_loopback_host("127.0.0.1")
+        assert is_loopback_host("::1")
+        assert is_loopback_host("localhost")
+
+    def test_non_loopback_hosts(self):
+        assert not is_loopback_host("0.0.0.0")  # noqa: S104
+        assert not is_loopback_host("192.168.1.10")
+        assert not is_loopback_host("example.com")
+        assert not is_loopback_host("")
+
+    def test_non_loopback_without_secret_is_rejected(self):
+        with pytest.raises(WebhookConfigError, match="OPS_AGENT_WEBHOOK_SECRET"):
+            validate_bind_security("0.0.0.0", None)  # noqa: S104
+
+    def test_empty_secret_counts_as_unset(self):
+        with pytest.raises(WebhookConfigError):
+            validate_bind_security("0.0.0.0", "")  # noqa: S104
+
+    def test_loopback_without_secret_warns(self):
+        assert validate_bind_security("127.0.0.1", None) is True
+
+    def test_secret_set_needs_no_warning(self):
+        assert validate_bind_security("0.0.0.0", "s3cret") is False  # noqa: S104
+        assert validate_bind_security("127.0.0.1", "s3cret") is False
+
+
+class TestClientKey:
+    def test_ignores_forwarded_for_by_default(self):
+        assert client_key("10.0.0.1", "1.2.3.4", trust_proxy=False) == "10.0.0.1"
+
+    def test_uses_last_forwarded_entry_when_trusted(self):
+        key = client_key("10.0.0.1", "6.6.6.6, 1.2.3.4", trust_proxy=True)
+        assert key == "1.2.3.4"
+
+    def test_falls_back_to_peer_without_header(self):
+        assert client_key("10.0.0.1", None, trust_proxy=True) == "10.0.0.1"
+
+
+class TestAlertWorker:
+    def test_submit_returns_false_when_queue_is_full(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def on_alert(_alert: NormalizedAlert) -> TriageReport:
+            started.set()
+            release.wait(timeout=10)
+            return _report()
+
+        worker = AlertWorker(on_alert, max_queue=1)
+        try:
+            assert worker.submit(_alert_for_queue()) is True
+            assert started.wait(timeout=5)  # 1件目は処理中でキューは空
+            assert worker.submit(_alert_for_queue()) is True  # キューに1件
+            assert worker.submit(_alert_for_queue()) is False  # 満杯
+        finally:
+            release.set()
+            worker.wait_idle()
+
+
+def test_client_key_ignores_non_ip_forwarded_value():
+    assert client_key("10.0.0.1", "not-an-ip", trust_proxy=True) == "10.0.0.1"
 
 
 def _group(*items: tuple[str, str]) -> dict:
@@ -291,11 +476,12 @@ class TestGroupedAlerts:
         url, shutdown = _start_server(on_alert, secret=None)
         try:
             response = httpx.post(url, json=_group(("A", "firing"), ("B", "firing")))
+            _wait_idle()
         finally:
             shutdown()
-        assert response.status_code == 200
+        assert response.status_code == 202
         assert received == ["A", "B"]
-        assert len(response.json()["processed"]) == 2
+        assert response.json()["accepted"] == ["A", "B"]
 
     def test_resolved_alerts_are_skipped_without_triage(self):
         received: list[str] = []
@@ -307,9 +493,10 @@ class TestGroupedAlerts:
         url, shutdown = _start_server(on_alert, secret=None)
         try:
             response = httpx.post(url, json=_group(("A", "resolved"), ("B", "firing")))
+            _wait_idle()
         finally:
             shutdown()
-        assert response.status_code == 200
+        assert response.status_code == 202
         assert received == ["B"]
         assert response.json()["skipped"] == [{"title": "A", "reason": "resolved"}]
 
@@ -323,12 +510,14 @@ class TestGroupedAlerts:
         url, shutdown = _start_server(on_alert, secret=None)
         try:
             response = httpx.post(url, json=_group(("A", "resolved")))
+            _wait_idle()
         finally:
             shutdown()
         assert response.status_code == 200
         assert calls == []
         assert response.json() == {
-            "processed": [],
+            "status": "ignored",
+            "accepted": [],
             "skipped": [{"title": "A", "reason": "resolved"}],
         }
 
@@ -344,11 +533,14 @@ class TestGroupedAlerts:
         )
         try:
             first = httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()  # triage 完了で completed になる
             second = httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
         finally:
             shutdown()
         assert calls == ["A"]
-        assert len(first.json()["processed"]) == 1
+        assert first.status_code == 202
+        assert first.json()["accepted"] == ["A"]
         assert second.status_code == 200
         assert second.json()["skipped"] == [{"title": "A", "reason": "duplicate"}]
 
@@ -369,33 +561,19 @@ class TestGroupedAlerts:
         try:
             body = _group(("A", "firing"), ("B", "firing"))
             first = httpx.post(url, json=body)
+            _wait_idle()  # B の失敗で確保が解放される
             fail["B"] = False
             second = httpx.post(url, json=body)
+            _wait_idle()
+            third = httpx.post(url, json=body)
         finally:
             shutdown()
-        assert first.status_code == 502
-        assert second.status_code == 200
+        assert first.status_code == 202
+        assert second.status_code == 202
+        assert second.json()["accepted"] == ["B"]
+        assert second.json()["skipped"] == [{"title": "A", "reason": "duplicate"}]
+        assert third.status_code == 200
         assert calls == ["A", "B", "B"]
-
-    def test_failure_response_includes_processed_and_skipped(self):
-        def on_alert(alert: NormalizedAlert) -> TriageReport:
-            if alert.title == "B":
-                msg = "boom"
-                raise RuntimeError(msg)
-            return _report()
-
-        url, shutdown = _start_server(on_alert, secret=None)
-        try:
-            response = httpx.post(
-                url,
-                json=_group(("A", "firing"), ("B", "firing"), ("C", "resolved")),
-            )
-        finally:
-            shutdown()
-        body = response.json()
-        assert response.status_code == 502
-        assert len(body["processed"]) == 1
-        assert body["skipped"] == [{"title": "C", "reason": "resolved"}]
 
     def test_resolved_then_refire_is_triaged_again(self):
         calls: list[str] = []
@@ -409,12 +587,14 @@ class TestGroupedAlerts:
         )
         try:
             httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
             httpx.post(url, json=_group(("A", "resolved")))
             third = httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
         finally:
             shutdown()
-        assert third.status_code == 200
-        assert len(third.json()["processed"]) == 1
+        assert third.status_code == 202
+        assert third.json()["accepted"] == ["A"]
         assert calls == ["A", "A"]
 
     def test_resend_while_pending_returns_retryable_409(self):
@@ -431,23 +611,80 @@ class TestGroupedAlerts:
         url, shutdown = _start_server(
             on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
         )
-        results: dict[str, httpx.Response] = {}
-        first = threading.Thread(
-            target=lambda: results.update(
-                first=httpx.post(url, json=_group(("A", "firing")), timeout=10)
-            )
-        )
         try:
-            first.start()
+            # 202 は triage の完了を待たずに返る（処理中のまま）
+            first = httpx.post(url, json=_group(("A", "firing")), timeout=10)
             assert started.wait(timeout=5)
             second = httpx.post(url, json=_group(("A", "firing")))
             release.set()
-            first.join(timeout=5)
+            _wait_idle()
+            third = httpx.post(url, json=_group(("A", "firing")))
         finally:
             release.set()
             shutdown()
+        assert first.status_code == 202
         assert second.status_code == 409
         assert second.headers["Retry-After"]
         assert second.json()["skipped"] == [{"title": "A", "reason": "pending"}]
-        assert results["first"].status_code == 200
+        # 処理が終わると completed になり、以後の再送は重複扱い
+        assert third.status_code == 200
+        assert third.json()["skipped"] == [{"title": "A", "reason": "duplicate"}]
         assert calls == ["A"]
+
+    def test_resend_after_failure_during_pending_window_is_not_lost(self):
+        """処理中に失敗しても記録が残らず、次の再送で再処理される。"""
+        attempts: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            attempts.append(alert.title)
+            if len(attempts) == 1:
+                msg = "boom"
+                raise RuntimeError(msg)
+            return _report()
+
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(3600)
+        )
+        try:
+            httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
+            retry = httpx.post(url, json=_group(("A", "firing")))
+            _wait_idle()
+        finally:
+            shutdown()
+        assert retry.status_code == 202
+        assert attempts == ["A", "A"]
+
+    def test_queue_full_releases_claim_and_returns_503(self):
+        release = threading.Event()
+        started = threading.Event()
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            started.set()
+            release.wait(timeout=5)
+            return _report()
+
+        dedup = AlertDeduplicator(3600)
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=dedup, max_queue=1
+        )
+        try:
+            httpx.post(url, json=_group(("A", "firing")))
+            assert started.wait(timeout=5)  # A は処理中でキューは空
+            httpx.post(url, json=_group(("B", "firing")))  # キューに1件
+            full = httpx.post(url, json=_group(("C", "firing")))
+            release.set()
+            _wait_idle()
+            resend = httpx.post(url, json=_group(("C", "firing")))
+            _wait_idle()
+        finally:
+            release.set()
+            shutdown()
+        assert full.status_code == 503
+        assert full.headers["Retry-After"]
+        assert full.json()["skipped"] == [{"title": "C", "reason": "queue full"}]
+        # 積めなかった C は確保が外れ、再送で処理される
+        assert resend.status_code == 202
+        assert calls == ["A", "B", "C"]
