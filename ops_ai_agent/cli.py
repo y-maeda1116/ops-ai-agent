@@ -307,21 +307,46 @@ def webhook(
     notify: Literal["console", "slack"] = typer.Option(
         "console", "--notify", help="通知先"
     ),
+    host: str | None = typer.Option(
+        None,
+        "--host",
+        help="bind するホスト（既定: 127.0.0.1、環境変数 OPS_AGENT_WEBHOOK_HOST）。"
+        "ループバック以外では OPS_AGENT_WEBHOOK_SECRET が必須",
+    ),
 ) -> None:
     """アラートWebhookを受け取り自動triageするHTTPサーバを起動する。"""
-    from ops_ai_agent.adapters.webhook_server import run_webhook_server
+    from ops_ai_agent.adapters.webhook_server import (
+        WebhookConfigError,
+        run_webhook_server,
+        url_host,
+        validate_bind_security,
+    )
 
     settings = Settings()
+    bind_host = host or settings.webhook_host
+    try:
+        unsigned = validate_bind_security(bind_host, settings.webhook_secret)
+    except WebhookConfigError as exc:
+        typer.echo(f"エラー: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if unsigned:
+        typer.echo(
+            "警告: OPS_AGENT_WEBHOOK_SECRET が未設定です。署名検証なしで受け付けます"
+            "（ループバックのみ許可）",
+            err=True,
+        )
     on_alert = build_webhook_on_alert(settings, notify=notify)
     typer.echo(
-        f"Webhookサーバを起動しました: http://127.0.0.1:{settings.webhook_port}/webhook"
+        f"Webhookサーバを起動しました: http://{url_host(bind_host)}:{settings.webhook_port}/webhook"
     )
     run_webhook_server(
         on_alert,
         secret=settings.webhook_secret,
         max_per_minute=settings.webhook_rate_limit,
+        host=bind_host,
         dedup_seconds=settings.webhook_dedup_seconds,
         port=settings.webhook_port,
+        trust_proxy=settings.webhook_trust_proxy,
     )
 
 

@@ -37,7 +37,8 @@ uv run ops-agent triage --log examples/logs/api-gateway-5xx.jsonl
 uv run ops-agent triage --alert "ALERT: 5xx急増" --notify slack
 uv run ops-agent ask "5xx急増の過去事例は？"
 uv run ops-agent bot                            # Slack Socket Mode Bot
-uv run ops-agent webhook                        # アラートWebhook受付サーバ
+uv run ops-agent webhook                        # アラートWebhook受付サーバ（127.0.0.1）
+uv run ops-agent webhook --host 0.0.0.0         # 外部から受ける（要 OPS_AGENT_WEBHOOK_SECRET）
 uv run ops-agent eval --cases eval/golden   # golden set 回帰テスト（要APIキー）
 uv run ops-agent usage                      # トークン/コスト集計を表示
 uv run ops-agent history list               # triage実行履歴を新しい順に表示
@@ -59,7 +60,9 @@ uv run ops-agent index                          # 反映後にインデックス
 | `OPS_AGENT_SLACK_CHANNEL` | - | 通知先チャンネル（既定: `#ops-alerts`） |
 | `OPS_AGENT_MAX_ITERATIONS` | - | エージェント反復上限（既定: 12） |
 | `OPS_AGENT_MAX_RETRIES` | - | API 一時的エラー（429/5xx/タイムアウト）のリトライ上限（既定: 2） |
-| `OPS_AGENT_WEBHOOK_SECRET` | ※2 | Webhook 署名検証用シークレット（`X-Signature: sha256=<HMAC>`） |
+| `OPS_AGENT_WEBHOOK_SECRET` | ※2 | Webhook 署名検証用シークレット（`X-Signature: sha256=<HMAC>`）。ループバック以外で受け付ける場合は必須（未設定だと起動を拒否）。ループバックのみ未設定を許可（警告を表示） |
+| `OPS_AGENT_WEBHOOK_HOST` | - | Webhook サーバの bind ホスト（既定: `127.0.0.1`。`--host` で上書き可。コンテナや別ホストから受けるなら `0.0.0.0`） |
+| `OPS_AGENT_WEBHOOK_TRUST_PROXY` | - | `true` でレート制限のキーに `X-Forwarded-For` の末尾（信頼するプロキシが追記した値）を使う（既定: false。リバースプロキシ配下のみ有効化） |
 | `OPS_AGENT_WEBHOOK_PORT` | - | Webhook サーバのポート（既定: 8080） |
 | `OPS_AGENT_WEBHOOK_RATE_LIMIT` | - | Webhook の毎分リクエスト上限（既定: 30） |
 | `OPS_AGENT_WEBHOOK_DEDUP_SECONDS` | - | 同一アラート（fingerprint / labels のハッシュ）の再通知を無視する秒数（既定: 3600、0 で無効） |
@@ -71,7 +74,7 @@ uv run ops-agent index                          # 反映後にインデックス
 | `OPS_AGENT_JIRA_PROJECT_KEY` | - | 起票先プロジェクトキー |
 
 ※1: Slack機能を使う場合のみ。
-※2: 未設定の場合は署名検証なしで動作（本番では設定を推奨）。
+※2: ループバック（127.0.0.1 など）のみで受ける場合は未設定でも署名検証なしで動作します（警告を表示）。それ以外の bind ホストでは必須です。Webhook は受信後すぐに 202 を返し、triage は裏で非同期に実行します（結果は --notify の通知先と履歴で確認）。処理中の同一アラートの再送は 409、キュー満杯は 503（どちらも Retry-After 付きで再送可能。1 回の通知に含まれるアラートは全件まとめて受け付けるか、全件を 503 で断る）、処理済みの再送は 200（duplicate）です。
 
 ## アーキテクチャ
 

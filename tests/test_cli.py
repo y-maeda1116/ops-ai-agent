@@ -226,6 +226,53 @@ def test_help_lists_webhook_command():
     assert "Webhook" in result.stdout
 
 
+def test_webhook_refuses_non_loopback_host_without_secret(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPS_AGENT_WEBHOOK_SECRET", raising=False)
+    started: list[str] = []
+    monkeypatch.setattr(
+        "ops_ai_agent.adapters.webhook_server.run_webhook_server",
+        lambda *a, **k: started.append("started"),
+    )
+    result = runner.invoke(app, ["webhook", "--host", "0.0.0.0"])  # noqa: S104
+    assert result.exit_code == 1
+    assert "OPS_AGENT_WEBHOOK_SECRET" in result.output
+    assert started == []
+
+
+def test_webhook_passes_host_to_server_when_secret_set(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPS_AGENT_WEBHOOK_SECRET", "whsec-test")
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        "ops_ai_agent.adapters.webhook_server.run_webhook_server",
+        lambda on_alert, **kwargs: captured.update(kwargs),
+    )
+    monkeypatch.setattr(
+        cli_module, "build_webhook_on_alert", lambda settings, notify: lambda a: None
+    )
+    result = runner.invoke(app, ["webhook", "--host", "0.0.0.0"])  # noqa: S104
+    assert result.exit_code == 0
+    assert captured["host"] == "0.0.0.0"  # noqa: S104
+
+
+def test_webhook_host_from_env_and_loopback_warns_without_secret(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPS_AGENT_WEBHOOK_SECRET", raising=False)
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        "ops_ai_agent.adapters.webhook_server.run_webhook_server",
+        lambda on_alert, **kwargs: captured.update(kwargs),
+    )
+    monkeypatch.setattr(
+        cli_module, "build_webhook_on_alert", lambda settings, notify: lambda a: None
+    )
+    result = runner.invoke(app, ["webhook"])
+    assert result.exit_code == 0
+    assert captured["host"] == "127.0.0.1"
+    assert "警告" in result.output
+
+
 def test_build_webhook_on_alert_triages_and_notifies(tmp_path, monkeypatch):
     from ops_ai_agent.config import Settings
     from ops_ai_agent.domain.webhook import NormalizedAlert
@@ -385,3 +432,18 @@ def test_triage_without_jira_config_creates_nothing(tmp_path, monkeypatch):
     log = _write_log(tmp_path)
     result = runner.invoke(app, ["triage", "--log", str(log)])
     assert result.exit_code == 0
+
+
+def test_webhook_startup_url_brackets_ipv6_host(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPS_AGENT_WEBHOOK_SECRET", raising=False)
+    monkeypatch.setattr(
+        "ops_ai_agent.adapters.webhook_server.run_webhook_server",
+        lambda on_alert, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        cli_module, "build_webhook_on_alert", lambda settings, notify: lambda a: None
+    )
+    result = runner.invoke(app, ["webhook", "--host", "::1"])
+    assert result.exit_code == 0
+    assert "http://[::1]:" in result.output
