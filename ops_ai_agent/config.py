@@ -1,6 +1,7 @@
 """アプリケーション設定（環境変数と.envから読み込み）。"""
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -46,7 +47,8 @@ class Settings(BaseSettings):
     prometheus_url: str | None = Field(
         default=None, validation_alias="OPS_AGENT_PROMETHEUS_URL"
     )
-    ticket_severity_threshold: str = Field(
+    # 書き間違いは起動時に弾く（未知の値は起票の判定で使えない）
+    ticket_severity_threshold: Literal["low", "medium", "high", "critical"] = Field(
         default="critical", validation_alias="OPS_AGENT_TICKET_SEVERITY_THRESHOLD"
     )
     jira_base_url: str | None = Field(
