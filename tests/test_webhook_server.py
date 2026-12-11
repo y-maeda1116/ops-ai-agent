@@ -396,6 +396,41 @@ class TestAlertWorker:
             release.set()
             worker.wait_idle()
 
+    def test_submit_batch_is_all_or_nothing(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            started.set()
+            release.wait(timeout=10)
+            return _report()
+
+        worker = AlertWorker(on_alert, max_queue=2)
+        try:
+            assert worker.submit(_alert_for_queue()) is True
+            assert started.wait(timeout=5)  # 1件目は処理中で処理待ちは空
+            assert worker.submit(_alert_for_queue()) is True  # 処理待ち 1 件
+            # 2 件は入りきらないので 1 件も積まない
+            assert worker.submit_batch([(_alert_for_queue(), None)] * 2) is False
+        finally:
+            release.set()
+            worker.wait_idle()
+        assert len(calls) == 2
+
+    def test_oversized_batch_is_accepted_when_idle(self):
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            return _report()
+
+        worker = AlertWorker(on_alert, max_queue=1)
+        assert worker.submit_batch([(_alert_for_queue(), None)] * 3) is True
+        worker.wait_idle()
+        assert len(calls) == 3
+
 
 def test_client_key_ignores_non_ip_forwarded_value():
     assert client_key("10.0.0.1", "not-an-ip", trust_proxy=True) == "10.0.0.1"
@@ -654,6 +689,42 @@ class TestGroupedAlerts:
             shutdown()
         assert retry.status_code == 202
         assert attempts == ["A", "A"]
+
+    def test_queue_full_rejects_whole_batch_without_dedup(self):
+        release = threading.Event()
+        started = threading.Event()
+        calls: list[str] = []
+
+        def on_alert(alert: NormalizedAlert) -> TriageReport:
+            calls.append(alert.title)
+            started.set()
+            release.wait(timeout=5)
+            return _report()
+
+        # 重複排除なし（ttl 0）でも、再送で受け付け済みの分が二重に処理されない
+        url, shutdown = _start_server(
+            on_alert, secret=None, deduplicator=AlertDeduplicator(0), max_queue=2
+        )
+        try:
+            httpx.post(url, json=_group(("A", "firing")))
+            assert started.wait(timeout=5)  # A は処理中で処理待ちは空
+            httpx.post(url, json=_group(("B", "firing")))  # 処理待ち 1 件
+            full = httpx.post(url, json=_group(("C", "firing"), ("D", "firing")))
+            release.set()
+            _wait_idle()
+            resend = httpx.post(url, json=_group(("C", "firing"), ("D", "firing")))
+            _wait_idle()
+        finally:
+            release.set()
+            shutdown()
+        assert full.status_code == 503
+        assert full.json()["accepted"] == []
+        assert full.json()["skipped"] == [
+            {"title": "C", "reason": "queue full"},
+            {"title": "D", "reason": "queue full"},
+        ]
+        assert resend.status_code == 202
+        assert calls == ["A", "B", "C", "D"]
 
     def test_queue_full_releases_claim_and_returns_503(self):
         release = threading.Event()

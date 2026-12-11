@@ -58,6 +58,11 @@ def _is_ipv6_host(host: str) -> bool:
         return False
 
 
+def url_host(host: str) -> str:
+    """URL に埋め込むホスト表記（IPv6 アドレスは角かっこで囲む）。"""
+    return f"[{host}]" if _is_ipv6_host(host) else host
+
+
 def validate_bind_security(host: str, secret: str | None) -> bool:
     """bind 先とシークレットの組み合わせを検証する。
 
@@ -91,7 +96,11 @@ def client_key(peer_ip: str, forwarded_for: str | None, *, trust_proxy: bool) ->
 
 
 class AlertWorker:
-    """受信したアラートを別スレッドで順に triage する（受信側は即時応答できる）。"""
+    """受信したアラートを別スレッドで順に triage する（受信側は即時応答できる）。
+
+    max_queue は処理待ち（実行中を除く）の上限。1 回の通知に含まれるアラートは
+    submit_batch でまとめて積み、全件入るときだけ受け付ける（一部だけ積まない）。
+    """
 
     def __init__(
         self,
@@ -99,22 +108,39 @@ class AlertWorker:
         max_queue: int = _MAX_QUEUE_SIZE,
     ) -> None:
         self._on_alert = on_alert
+        self._max_queue = max_queue
         self._queue: queue.Queue[tuple[NormalizedAlert, DoneCallback | None]] = (
-            queue.Queue(maxsize=max_queue)
+            queue.Queue()
         )
+        self._waiting = 0
+        self._lock = threading.Lock()
         threading.Thread(target=self._run, name="alert-worker", daemon=True).start()
 
     def submit(
         self, alert: NormalizedAlert, on_done: DoneCallback | None = None
     ) -> bool:
-        """キューへ積む。満杯なら False。
+        """1 件を積む。満杯なら False。
 
         on_done は処理後にワーカースレッドから呼ばれる（成功 True、失敗 False）。
         """
-        try:
-            self._queue.put_nowait((alert, on_done))
-        except queue.Full:
-            return False
+        return self.submit_batch([(alert, on_done)])
+
+    def submit_batch(
+        self, items: list[tuple[NormalizedAlert, DoneCallback | None]]
+    ) -> bool:
+        """全件をまとめて積む。全件が入らないときは 1 件も積まずに False。
+
+        上限より大きい通知でも、処理待ちが空なら受け付ける（再送しても永久に
+        入らない状態を避けるため）。
+        """
+        if not items:
+            return True
+        with self._lock:
+            if self._waiting > 0 and self._waiting + len(items) > self._max_queue:
+                return False
+            self._waiting += len(items)
+            for item in items:
+                self._queue.put_nowait(item)
         return True
 
     def wait_idle(self) -> None:
@@ -124,6 +150,8 @@ class AlertWorker:
     def _run(self) -> None:
         while True:
             alert, on_done = self._queue.get()
+            with self._lock:
+                self._waiting -= 1
             succeeded = False
             try:
                 self._on_alert(alert)
@@ -309,10 +337,9 @@ def create_handler(
                 # WebhookPayloadError は ValueError の子なのでここで捕捉される
                 self._send_json(400, {"error": "unrecognized payload"})
                 return
-            accepted: list[str] = []
             skipped: list[dict[str, str]] = []
             pending = False
-            queue_full = False
+            to_submit: list[tuple[NormalizedAlert, str, str | None]] = []
             for alert in alerts:
                 key = alert_key(alert)
                 if is_resolved(alert):
@@ -329,22 +356,23 @@ def create_handler(
                     skipped.append({"title": alert.title, "reason": "pending"})
                     pending = True
                     continue
-                if not alert_worker.submit(alert, _finish_claim(dedup, key, token)):
-                    # 積めなかった分は確保を外し、再送で処理できるようにする
+                to_submit.append((alert, key, token))
+            # 通知は再送時にまるごと届くため、一部だけ積むと受け付け済みの分が
+            # 二重に処理されうる（重複排除が無効・期限切れのとき）。全件か 0 件かにする
+            if not alert_worker.submit_batch(
+                [(a, _finish_claim(dedup, k, t)) for a, k, t in to_submit]
+            ):
+                for alert, key, token in to_submit:
                     dedup.forget(key, token)
                     skipped.append({"title": alert.title, "reason": "queue full"})
-                    queue_full = True
-                    continue
-                accepted.append(alert.title)
-            result: dict[str, object] = {"accepted": accepted, "skipped": skipped}
-            if queue_full:
-                # 受け付けた分は処理され、再送時は重複排除で残りだけ積まれる
                 self._send_json(
                     503,
-                    {"error": "queue full", **result},
+                    {"error": "queue full", "accepted": [], "skipped": skipped},
                     {"Retry-After": "5"},
                 )
                 return
+            accepted = [alert.title for alert, _, _ in to_submit]
+            result: dict[str, object] = {"accepted": accepted, "skipped": skipped}
             if pending:
                 self._send_json(
                     409,

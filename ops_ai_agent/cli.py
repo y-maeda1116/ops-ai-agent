@@ -318,6 +318,7 @@ def webhook(
     from ops_ai_agent.adapters.webhook_server import (
         WebhookConfigError,
         run_webhook_server,
+        url_host,
         validate_bind_security,
     )
 
@@ -336,7 +337,7 @@ def webhook(
         )
     on_alert = build_webhook_on_alert(settings, notify=notify)
     typer.echo(
-        f"Webhookサーバを起動しました: http://{bind_host}:{settings.webhook_port}/webhook"
+        f"Webhookサーバを起動しました: http://{url_host(bind_host)}:{settings.webhook_port}/webhook"
     )
     run_webhook_server(
         on_alert,

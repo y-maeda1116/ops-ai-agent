@@ -432,3 +432,18 @@ def test_triage_without_jira_config_creates_nothing(tmp_path, monkeypatch):
     log = _write_log(tmp_path)
     result = runner.invoke(app, ["triage", "--log", str(log)])
     assert result.exit_code == 0
+
+
+def test_webhook_startup_url_brackets_ipv6_host(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPS_AGENT_WEBHOOK_SECRET", raising=False)
+    monkeypatch.setattr(
+        "ops_ai_agent.adapters.webhook_server.run_webhook_server",
+        lambda on_alert, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        cli_module, "build_webhook_on_alert", lambda settings, notify: lambda a: None
+    )
+    result = runner.invoke(app, ["webhook", "--host", "::1"])
+    assert result.exit_code == 0
+    assert "http://[::1]:" in result.output
