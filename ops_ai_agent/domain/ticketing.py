@@ -9,8 +9,16 @@ _SEVERITY_RANK: dict[str, int] = {"low": 0, "medium": 1, "high": 2, "critical": 
 
 
 def severity_at_or_above(severity: str, threshold: str) -> bool:
-    """severity がしきい値以上の重要度かを判定する。"""
-    return _SEVERITY_RANK.get(severity, -1) >= _SEVERITY_RANK.get(threshold, 0)
+    """severity がしきい値以上の重要度かを判定する。
+
+    どちらかが未知の値なら False（起票しない側に倒す）。しきい値の書き間違い
+    （"critcal" など）を low と同じに扱うと、すべての重要度で起票してしまう。
+    """
+    rank = _SEVERITY_RANK.get(severity)
+    bar = _SEVERITY_RANK.get(threshold)
+    if rank is None or bar is None:
+        return False
+    return rank >= bar
 
 
 def report_fingerprint(report: TriageReport) -> str:

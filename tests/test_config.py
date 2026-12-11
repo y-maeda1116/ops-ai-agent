@@ -1,6 +1,7 @@
 """Settings のテスト。"""
 
 import pytest
+from pydantic import ValidationError
 
 from ops_ai_agent.config import Settings
 
@@ -78,3 +79,11 @@ def test_require_keys_present(tmp_path, monkeypatch):
     settings = Settings(_env_file=None)
     assert settings.require_anthropic_key() == "sk-test"
     assert settings.require_voyage_key() == "pa-test"
+
+
+def test_ticket_threshold_typo_is_rejected(monkeypatch, tmp_path):
+    # 書き間違いを黙って受け付けると、意図しない重要度で起票する
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPS_AGENT_TICKET_SEVERITY_THRESHOLD", "critcal")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)

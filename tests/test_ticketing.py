@@ -106,6 +106,19 @@ def test_threshold_matrix(severity: str, threshold: str, expected: bool):
     assert severity_at_or_above(severity, threshold) is expected
 
 
+@pytest.mark.parametrize(
+    ("severity", "threshold"),
+    [
+        ("low", "critcal"),  # しきい値の書き間違いで全件起票しない
+        ("critical", "Critical"),
+        ("critical", ""),
+        ("unknown", "low"),  # 重要度が未知なら起票しない
+    ],
+)
+def test_unknown_values_do_not_open_tickets(severity: str, threshold: str):
+    assert severity_at_or_above(severity, threshold) is False
+
+
 def test_json_ticket_store_roundtrip(tmp_path):
     from ops_ai_agent.adapters.ticket_store import JsonTicketStore
 
