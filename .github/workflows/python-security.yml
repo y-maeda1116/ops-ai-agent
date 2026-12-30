@@ -8,7 +8,7 @@ on:
 jobs:
   python-security:
     name: Python Security Check
-    uses: y-maeda1116/security-base/.github/workflows/reusable-py-security.yml@87ef71874a86ea813f42d0aefab018ed53c59a70 # v1.0.0
+    uses: y-maeda1116/security-base/.github/workflows/reusable-py-security.yml@da113125ba5245b5a18bf5d0d130beec6ab43749 # v1.2.0
     with:
       python-version: "3.13"
       bandit-target: "ops_ai_agent"
